@@ -4,6 +4,8 @@
 #include "math.h"
 #include <complex>
 #include <vector>
+#include <numeric>
+#include <functional>
 #include "hipfftHandle.h"
 #include "hipfft.h"
 #include "hipfft-version.h"
@@ -303,6 +305,146 @@ hipfftResult hipfftMakePlan3d(hipfftHandle plan, int nx, int ny, int nz, hipfftT
         default:
             return HIPFFT_INVALID_PLAN;
     }
+    return HIPFFT_SUCCESS;
+}
+
+
+// cuFFT advanced layout: element (b, x0..x[rank-1]) sits at
+// b*dist + stride*(x[rank-1] + embed[rank-1]*(x[rank-2] + embed[rank-2]*(...)))
+static std::vector<std::int64_t> embeddedStrides(int rank, const int *embed, int stride)
+{
+    std::vector<std::int64_t> strides(rank + 1, 0);
+    std::int64_t step = stride;
+    for (int d = rank - 1; d >= 0; d--)
+    {
+        strides[d + 1] = step;
+        step *= embed[d];
+    }
+    return strides;
+}
+
+
+static std::int64_t product(const std::vector<int> &shape)
+{
+    return std::accumulate(shape.begin(), shape.end(), (std::int64_t)1, std::multiplies<std::int64_t>());
+}
+
+
+hipfftResult hipfftPlanMany(hipfftHandle *plan,
+                            int rank,
+                            int *n,
+                            int *inembed,
+                            int istride,
+                            int idist,
+                            int *onembed,
+                            int ostride,
+                            int odist,
+                            hipfftType type,
+                            int batch)
+{
+    hipfftHandle h = nullptr;
+    hipfftResult result = hipfftCreate(&h);
+    if (result != HIPFFT_SUCCESS) return result;
+    result = hipfftMakePlanMany(h, rank, n, inembed, istride, idist,
+                                onembed, ostride, odist, type, batch, nullptr);
+    *plan = h;
+    return result;
+}
+
+
+hipfftResult hipfftMakePlanMany(hipfftHandle plan,
+                                int rank,
+                                int *n,
+                                int *inembed,
+                                int istride,
+                                int idist,
+                                int *onembed,
+                                int ostride,
+                                int odist,
+                                hipfftType type,
+                                int batch,
+                                size_t *workSize)
+{
+    if (plan == nullptr) return HIPFFT_INVALID_PLAN;
+    if (rank < 1 || n == nullptr || batch < 1) return HIPFFT_INVALID_VALUE;
+
+    // oneMKL allocates and owns its workspace, so the caller needs none.
+    if (workSize != nullptr) *workSize = 0;
+
+    bool realInput = (type == HIPFFT_R2C || type == HIPFFT_D2Z);
+    bool realOutput = (type == HIPFFT_C2R || type == HIPFFT_Z2D);
+
+    std::vector<int> realShape(n, n + rank);
+    std::vector<int> halfShape(realShape);
+    halfShape.back() = halfShape.back() / 2 + 1;
+    std::vector<int> inShape = realOutput ? halfShape : realShape;
+    std::vector<int> outShape = realInput ? halfShape : realShape;
+
+    // basic (contiguous) layout when either embed is null, as in cuFFT
+    if (inembed == nullptr || onembed == nullptr)
+    {
+        inembed = inShape.data();
+        onembed = outShape.data();
+        istride = 1;
+        ostride = 1;
+        idist = product(inShape);
+        odist = product(outShape);
+    }
+
+    std::vector<std::int64_t> dimensions(n, n + rank);
+    std::vector<std::int64_t> inStrides = embeddedStrides(rank, inembed, istride);
+    std::vector<std::int64_t> outStrides = embeddedStrides(rank, onembed, ostride);
+
+    // oneMKL's forward domain is the real side for R2C/C2R, so C2R swaps in and out.
+    H4I::MKLShim::fftLayout forwardIn {dimensions, inStrides, outStrides, idist, odist, batch};
+    H4I::MKLShim::fftLayout forwardOut {dimensions, outStrides, inStrides, odist, idist, batch};
+
+    // a complex plan with different in/out layouts would need the layouts
+    // swapped for backward transforms; not supported yet.
+    bool sameLayout = (inStrides == outStrides && idist == odist);
+
+    switch (type)
+    {
+        case HIPFFT_R2C:
+            plan->descSR = H4I::MKLShim::createFFTDescriptorSR(plan->ctxt, forwardIn);
+            break;
+        case HIPFFT_C2R:
+            plan->descSR = H4I::MKLShim::createFFTDescriptorSR(plan->ctxt, forwardOut);
+            break;
+        case HIPFFT_D2Z:
+            plan->descDR = H4I::MKLShim::createFFTDescriptorDR(plan->ctxt, forwardIn);
+            break;
+        case HIPFFT_Z2D:
+            plan->descDR = H4I::MKLShim::createFFTDescriptorDR(plan->ctxt, forwardOut);
+            break;
+        case HIPFFT_C2C:
+            if (!sameLayout) return HIPFFT_NOT_IMPLEMENTED;
+            plan->descSC = H4I::MKLShim::createFFTDescriptorSC(plan->ctxt, forwardIn);
+            break;
+        case HIPFFT_Z2Z:
+            if (!sameLayout) return HIPFFT_NOT_IMPLEMENTED;
+            plan->descDC = H4I::MKLShim::createFFTDescriptorDC(plan->ctxt, forwardIn);
+            break;
+        default:
+            return HIPFFT_INVALID_PLAN;
+    }
+    return HIPFFT_SUCCESS;
+}
+
+
+// oneMKL manages its own workspace: the work area is recorded but not used.
+hipfftResult hipfftSetWorkArea(hipfftHandle plan, void *workArea)
+{
+    if (plan == nullptr) return HIPFFT_INVALID_PLAN;
+    plan->workBuffer = workArea;
+    return HIPFFT_SUCCESS;
+}
+
+
+hipfftResult hipfftSetAutoAllocation(hipfftHandle plan, int autoAllocate)
+{
+    if (plan == nullptr) return HIPFFT_INVALID_PLAN;
+    plan->autoAllocate = (autoAllocate != 0);
     return HIPFFT_SUCCESS;
 }
 
